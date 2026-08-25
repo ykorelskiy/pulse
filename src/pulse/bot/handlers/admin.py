@@ -671,7 +671,7 @@ async def cmd_prompt(message: types.Message) -> None:
             filename=filename,
         )
 
-        # 1. Send as ready-to-copy .txt document
+        # Send as ready-to-copy .txt document
         await message.answer_document(
             document=doc_file,
             caption=(
@@ -680,11 +680,6 @@ async def cmd_prompt(message: types.Message) -> None:
             ),
             parse_mode=ParseMode.MARKDOWN,
         )
-
-        # 2. Also send text chunks in message for quick viewing
-        chunks = split_long_message(prompt_text, max_chars=3900)
-        for chunk in chunks:
-            await message.answer(chunk, parse_mode=None, disable_web_page_preview=True)
 
     except Exception as e:
         logger.error("cmd_prompt_failed", error=str(e))

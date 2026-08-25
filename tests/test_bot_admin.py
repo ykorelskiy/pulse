@@ -95,7 +95,7 @@ async def test_cmd_prompt_generates_txt_file():
         assert "{{CURRENT_DATE}}" not in doc_content
         assert "{{NEWS}}" not in doc_content
 
-        # Verify text answer was also called for chunks
-        assert mock_message.answer.called
+        # Verify text answer was NOT called (no text spam in chat)
+        assert not mock_message.answer.called
 
 
