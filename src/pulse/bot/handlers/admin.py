@@ -580,9 +580,49 @@ MONTHS_RU = {
     9: "СЕНТЯБРЯ", 10: "ОКТЯБРЯ", 11: "НОЯБРЯ", 12: "ДЕКАБРЯ"
 }
 
+def get_master_prompt_template() -> str:
+    """Find and read pulse_day_master_prompt.md from artifacts/."""
+    candidates = [
+        Path.cwd() / "artifacts" / "pulse_day_master_prompt.md",
+        Path(__file__).resolve().parents[4] / "artifacts" / "pulse_day_master_prompt.md",
+        Path(__file__).resolve().parents[3] / "artifacts" / "pulse_day_master_prompt.md",
+        Path("/var/www/pulse/artifacts/pulse_day_master_prompt.md"),
+    ]
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate.read_text(encoding="utf-8")
+    raise FileNotFoundError("Не найден файл artifacts/pulse_day_master_prompt.md")
+
+
+def split_long_message(text: str, max_chars: int = 3900) -> list[str]:
+    """Split text into chunks not exceeding max_chars, breaking at line boundaries if possible."""
+    if len(text) <= max_chars:
+        return [text]
+
+    chunks = []
+    lines = text.split("\n")
+    current_chunk = []
+    current_length = 0
+
+    for line in lines:
+        line_len = len(line) + 1  # +1 for newline
+        if current_length + line_len > max_chars and current_chunk:
+            chunks.append("\n".join(current_chunk))
+            current_chunk = [line]
+            current_length = line_len
+        else:
+            current_chunk.append(line)
+            current_length += line_len
+
+    if current_chunk:
+        chunks.append("\n".join(current_chunk))
+
+    return chunks
+
+
 @router.message(Command("prompt"))
 async def cmd_prompt(message: types.Message) -> None:
-    """Generate the exact prompt text for the image generator."""
+    """Generate the exact prompt text for the image generator and send as a .txt document and messages."""
     if not is_admin(message.from_user):
         return
 
@@ -599,35 +639,52 @@ async def cmd_prompt(message: types.Message) -> None:
         ranker = TopicRanker(target_date_str=target_date)
         _, top_50, _ = ranker.get_top_curated_digest(items_per_category=10, top_k=10)
         news_items = top_50[:15]
-        
+
         news_list = []
         for i, item in enumerate(news_items, 1):
             headline = (item.get("headline") or item.get("title") or item.get("text") or "").strip()
             headline = " ".join(headline.split())  # remove newlines
             if headline:
                 news_list.append(f"{i}. {headline}")
-        
+
         news_str = "\n".join(news_list)
-        
+
         year, month, day = target_date.split("-")
         month_name = MONTHS_RU[int(month)]
         formatted_date = f"{int(day)} {month_name} {year}"
-        
-        prompt_text = (
-            "Используй прикреплённый файл pulse_day_master_prompt.md как главный промпт.\n\n"
-            "Используй первый референс для точного внешнего вида робота.\n"
-            "Используй второй и третий референсы только для художественной стилистики и принципа композиции.\n\n"
-            "ПЕРЕМЕННАЯ ТЕКУЩЕЙ ДАТЫ:\n"
-            f"CURRENT_DATE = {formatted_date}\n\n"
-            "ПЕРЕМЕННАЯ НОВОСТЕЙ:\n"
-            "NEWS = \n\n"
-            f"{news_str}\n\n"
-            "Строго следуй master prompt.\n"
-            "Особенно важно: дата CURRENT_DATE имеет приоритет над любыми датами, которые видны на референсных изображениях."
+
+        try:
+            template = get_master_prompt_template()
+        except FileNotFoundError:
+            template = (
+                "# ПУЛЬС ДНЯ — MASTER PROMPT\n\n"
+                "CURRENT_DATE: {{CURRENT_DATE}}\n\n"
+                "# 15 НОВОСТЕЙ\n\n"
+                "{{NEWS}}\n"
+            )
+
+        prompt_text = template.replace("{{CURRENT_DATE}}", formatted_date).replace("{{NEWS}}", news_str)
+
+        filename = f"pulse_prompt_{target_date}.txt"
+        doc_file = types.BufferedInputFile(
+            prompt_text.encode("utf-8"),
+            filename=filename,
         )
-        
-        # Send without any markdown parsing so it's a raw string, easy to copy exactly
-        await message.answer(prompt_text, parse_mode=None, disable_web_page_preview=True)
+
+        # 1. Send as ready-to-copy .txt document
+        await message.answer_document(
+            document=doc_file,
+            caption=(
+                f"📄 **Готовый промпт для нейросети** (Пульс дня — {formatted_date})\n\n"
+                f"Скопируйте содержимое этого `.txt` файла прямо в нейросеть."
+            ),
+            parse_mode=ParseMode.MARKDOWN,
+        )
+
+        # 2. Also send text chunks in message for quick viewing
+        chunks = split_long_message(prompt_text, max_chars=3900)
+        for chunk in chunks:
+            await message.answer(chunk, parse_mode=None, disable_web_page_preview=True)
 
     except Exception as e:
         logger.error("cmd_prompt_failed", error=str(e))

@@ -46,3 +46,56 @@ def test_build_top_selection_keyboard():
     assert "🗑 Убрать выбранные (2)" in action_row_preview[0].text
     assert "confirm_publish_2026-08-17" in action_row_preview[1].callback_data
 
+
+import pytest
+from unittest.mock import AsyncMock, patch
+from pulse.bot.handlers.admin import cmd_prompt, get_master_prompt_template, split_long_message
+
+
+def test_get_master_prompt_template():
+    template = get_master_prompt_template()
+    assert "{{CURRENT_DATE}}" in template
+    assert "{{NEWS}}" in template
+
+
+def test_split_long_message():
+    text = "line1\nline2\nline3\nline4"
+    chunks = split_long_message(text, max_chars=12)
+    assert len(chunks) > 1
+    assert "".join(chunks).replace("\n", "") == "line1line2line3line4"
+
+
+@pytest.mark.asyncio
+async def test_cmd_prompt_generates_txt_file():
+    mock_message = AsyncMock()
+    mock_message.from_user.id = 123456789
+    mock_message.from_user.username = "anta9onist"
+    mock_message.text = "/prompt 2026-08-25"
+
+    mock_ranker_instance = MagicMock()
+    mock_ranker_instance.get_top_curated_digest.return_value = (
+        [],
+        [{"headline": f"Тестовая новость {i}"} for i in range(1, 16)],
+        [],
+    )
+
+    with patch("pulse.bot.handlers.admin.TopicRanker", return_value=mock_ranker_instance), \
+         patch("pulse.bot.handlers.admin.get_config") as mock_cfg:
+        mock_cfg.return_value.settings.ADMIN_CHAT_ID = 123456789
+
+        await cmd_prompt(mock_message)
+
+        # Verify document was sent
+        assert mock_message.answer_document.called
+        doc_kwargs = mock_message.answer_document.call_args.kwargs
+        assert doc_kwargs["document"].filename == "pulse_prompt_2026-08-25.txt"
+        doc_content = doc_kwargs["document"].data.decode("utf-8")
+        assert "25 АВГУСТА 2026" in doc_content
+        assert "1. Тестовая новость 1" in doc_content
+        assert "{{CURRENT_DATE}}" not in doc_content
+        assert "{{NEWS}}" not in doc_content
+
+        # Verify text answer was also called for chunks
+        assert mock_message.answer.called
+
+
