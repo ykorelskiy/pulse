@@ -14,6 +14,11 @@ from pulse.logging import get_logger
 logger = get_logger("pulse.publisher.vk")
 
 VK_API_VERSION = "5.199"
+VK_FLOOD_CONTROL_CODE = 9
+
+
+class _VKFloodControlError(RuntimeError):
+    """Raised when VK API returns error_code 9 (Flood Control)."""
 
 
 class VKPublisher:
@@ -115,7 +120,7 @@ class VKPublisher:
                     logger.info("vk_image_converted_to_jpeg", size_bytes=len(jpeg_bytes))
 
                     # 2 & 3. Get Wall Upload Server URL and upload with retries
-                    max_retries = 3
+                    max_retries = 5
                     last_error: Exception | None = None
 
                     for attempt in range(1, max_retries + 1):
@@ -130,11 +135,23 @@ class VKPublisher:
                             data_server = res_server.json()
 
                             if "response" not in data_server or "upload_url" not in data_server["response"]:
-                                err_msg = data_server.get("error", {}).get("error_msg", str(data_server))
-                                logger.error("vk_get_upload_server_failed", attempt=attempt, error=err_msg)
+                                vk_error = data_server.get("error", {})
+                                error_code = vk_error.get("error_code")
+                                err_msg = vk_error.get("error_msg", str(data_server))
+                                logger.error(
+                                    "vk_get_upload_server_failed",
+                                    attempt=attempt,
+                                    error=err_msg,
+                                    error_code=error_code,
+                                )
+                                if error_code == VK_FLOOD_CONTROL_CODE:
+                                    raise _VKFloodControlError(f"VK photos.getWallUploadServer failed: {err_msg}")
                                 raise RuntimeError(f"VK photos.getWallUploadServer failed: {err_msg}")
 
                             upload_url = data_server["response"]["upload_url"]
+
+                            # Preventive pause before upload to avoid rate limits
+                            await asyncio.sleep(1.0)
 
                             # Upload JPEG photo bytes to VK Upload Server
                             files = {"photo": ("cover.jpg", jpeg_bytes, "image/jpeg")}
@@ -148,6 +165,9 @@ class VKPublisher:
                                     response=upload_result,
                                 )
                                 raise RuntimeError("VK Upload Server returned empty photo field.")
+
+                            # Preventive pause before save to avoid rate limits
+                            await asyncio.sleep(1.0)
 
                             # 4. Save Wall Photo
                             save_url = "https://api.vk.com/method/photos.saveWallPhoto"
@@ -163,8 +183,17 @@ class VKPublisher:
                             data_save = res_save.json()
 
                             if "response" not in data_save or len(data_save["response"]) == 0:
-                                err_msg = data_save.get("error", {}).get("error_msg", str(data_save))
-                                logger.error("vk_save_wall_photo_failed", attempt=attempt, error=err_msg)
+                                vk_error = data_save.get("error", {})
+                                error_code = vk_error.get("error_code")
+                                err_msg = vk_error.get("error_msg", str(data_save))
+                                logger.error(
+                                    "vk_save_wall_photo_failed",
+                                    attempt=attempt,
+                                    error=err_msg,
+                                    error_code=error_code,
+                                )
+                                if error_code == VK_FLOOD_CONTROL_CODE:
+                                    raise _VKFloodControlError(f"VK photos.saveWallPhoto failed: {err_msg}")
                                 raise RuntimeError(f"VK photos.saveWallPhoto failed: {err_msg}")
 
                             saved_photo = data_save["response"][0]
@@ -186,7 +215,16 @@ class VKPublisher:
                         except Exception as retry_err:
                             last_error = retry_err
                             if attempt < max_retries:
-                                await asyncio.sleep(2.0 * attempt)
+                                if isinstance(retry_err, _VKFloodControlError):
+                                    delay = 15.0 * (2 ** (attempt - 1))  # 15s, 30s, 60s, 120s
+                                    logger.warning(
+                                        "vk_flood_control_backoff",
+                                        attempt=attempt,
+                                        delay_seconds=delay,
+                                    )
+                                else:
+                                    delay = 3.0 * attempt  # 3s, 6s, 9s, 12s, 15s
+                                await asyncio.sleep(delay)
 
                     if last_error is not None:
                         raise last_error
@@ -207,12 +245,35 @@ class VKPublisher:
             if photo_attachment_id:
                 post_params["attachments"] = photo_attachment_id
 
-            res_post = await client.post(post_url, data=post_params)
-            data_post = res_post.json()
+            # Preventive pause before wall.post to avoid rate limits
+            if photo_attachment_id:
+                await asyncio.sleep(1.0)
 
-            if "error" in data_post:
-                err_msg = data_post["error"].get("error_msg", str(data_post["error"]))
-                logger.error("vk_wall_post_failed", error=err_msg)
+            # Retry wall.post with Flood Control awareness
+            wall_post_retries = 3
+            for wp_attempt in range(1, wall_post_retries + 1):
+                res_post = await client.post(post_url, data=post_params)
+                data_post = res_post.json()
+
+                if "error" not in data_post:
+                    break
+
+                vk_error = data_post["error"]
+                error_code = vk_error.get("error_code")
+                err_msg = vk_error.get("error_msg", str(vk_error))
+                logger.error(
+                    "vk_wall_post_failed",
+                    attempt=wp_attempt,
+                    error=err_msg,
+                    error_code=error_code,
+                )
+
+                if error_code == VK_FLOOD_CONTROL_CODE and wp_attempt < wall_post_retries:
+                    delay = 15.0 * (2 ** (wp_attempt - 1))
+                    logger.warning("vk_wall_post_flood_control_backoff", attempt=wp_attempt, delay_seconds=delay)
+                    await asyncio.sleep(delay)
+                    continue
+
                 raise RuntimeError(f"VK API error (wall.post): {err_msg}")
 
             post_id = data_post["response"]["post_id"]
