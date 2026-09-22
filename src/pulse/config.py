@@ -154,6 +154,14 @@ class ConfigManager:
         self.base_dir = base_dir or Path.cwd()
         self.config_dir = self.base_dir / "config"
 
+        # Explicitly load .env file from root directory to support cron/isolated script execution
+        from dotenv import load_dotenv
+        env_file_path = self.base_dir / ".env"
+        if env_file_path.exists():
+            load_dotenv(dotenv_path=env_file_path)
+        else:
+            load_dotenv()
+
         try:
             self.settings = Settings()
         except Exception as e:

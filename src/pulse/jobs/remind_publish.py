@@ -36,11 +36,7 @@ async def run_remind_publish(minutes_left: int = 30) -> None:
     res = client.table("site_issues").select("*").eq("issue_date", today_str).execute()
     rows = res.data or []
 
-    if not rows:
-        logger.info("no_issue_found_nothing_to_remind", date=today_str)
-        return
-
-    row = rows[0]
+    row = rows[0] if rows else {}
     image_path = row.get("image_path")
     confirmed = row.get("confirmed", False)
     has_cover = has_valid_cover(image_path)
