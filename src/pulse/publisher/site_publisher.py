@@ -51,10 +51,26 @@ def get_active_cycle_start_iso(target_date_str: str | None = None) -> str:
     now_msk = datetime.now(timezone.utc).astimezone(MSK_TZ)
     today_18msk = now_msk.replace(hour=18, minute=0, second=0, microsecond=0)
     if now_msk >= today_18msk:
-        start_msk = today_18msk
+        start_msk = today_18msk - timedelta(days=1)
     else:
         start_msk = today_18msk - timedelta(days=1)
     return start_msk.astimezone(timezone.utc).isoformat()
+
+
+def get_active_cycle_end_iso(target_date_str: str | None = None) -> str:
+    """Return ISO timestamp for the END of the current news cycle (18:00 MSK today).
+
+    News collected after this boundary belong to the NEXT day's digest.
+    """
+    if target_date_str:
+        dt = datetime.strptime(target_date_str, "%Y-%m-%d").replace(tzinfo=MSK_TZ)
+        end_msk = dt.replace(hour=18, minute=0, second=0, microsecond=0)
+        return end_msk.astimezone(timezone.utc).isoformat()
+
+    now_msk = datetime.now(timezone.utc).astimezone(MSK_TZ)
+    today_18msk = now_msk.replace(hour=18, minute=0, second=0, microsecond=0)
+    # Upper boundary is always today 18:00 MSK
+    return today_18msk.astimezone(timezone.utc).isoformat()
 
 
 def has_valid_cover(image_path: str | None) -> bool:

@@ -35,26 +35,24 @@ async def run_fetch_job() -> int:
         try:
             articles = await adapter.fetch_latest()
 
-            # For calend_ru: delete all previous entries before saving the new one
-            if adapter.source_id == "calend_ru" and articles:
-                try:
-                    repo.client.table("news_items").delete().eq(
-                        "source_id", "calend_ru"
-                    ).execute()
-                except Exception:
-                    pass
-
             for art in articles:
                 headline = getattr(art, "headline", getattr(art, "title", ""))
                 if not headline:
                     continue
 
-                saved = repo.add_article(
-                    source_id=adapter.source_id,
-                    headline=headline,
-                    url=art.url,
-                    summary=getattr(art, "summary", "") or "",
-                )
+                if adapter.source_id == "calend_ru":
+                    saved = repo.save_calend_ru_article(
+                        headline=headline,
+                        url=art.url,
+                        summary=getattr(art, "summary", "") or "",
+                    )
+                else:
+                    saved = repo.add_article(
+                        source_id=adapter.source_id,
+                        headline=headline,
+                        url=art.url,
+                        summary=getattr(art, "summary", "") or "",
+                    )
                 if saved:
                     total_saved += 1
         except Exception as e:

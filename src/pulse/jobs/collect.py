@@ -104,13 +104,20 @@ async def run_collect_job() -> int:
             for article in articles:
                 pub_iso = article.published_at.isoformat() if article.published_at else None
                 try:
-                    repo.add_article(
-                        source_id=article.source_id,
-                        headline=article.headline,
-                        url=article.url,
-                        published_at=pub_iso,
-                        summary=getattr(article, "summary", ""),
-                    )
+                    if article.source_id == "calend_ru":
+                        repo.save_calend_ru_article(
+                            headline=article.headline,
+                            url=article.url,
+                            summary=getattr(article, "summary", "") or "",
+                        )
+                    else:
+                        repo.add_article(
+                            source_id=article.source_id,
+                            headline=article.headline,
+                            url=article.url,
+                            published_at=pub_iso,
+                            summary=getattr(article, "summary", ""),
+                        )
                     new_count += 1
                 except Exception as ex:
                     logger.debug("skip_article", url=article.url, reason=str(ex))

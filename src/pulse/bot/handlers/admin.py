@@ -107,6 +107,7 @@ async def cmd_top_news(message: types.Message) -> None:
     /top -> top 15 news by New Model
     /top 20 -> top 20 news by New Model
     /top compare -> compare ranks between New Model (primary) and Legacy Model
+    /top refresh -> force recalculate even if news list is already frozen
     """
     if not is_admin(message.from_user):
         return
@@ -114,6 +115,7 @@ async def cmd_top_news(message: types.Message) -> None:
     text = (message.text or "").strip()
     parts = text.split()
     is_compare = len(parts) > 1 and parts[1].lower() == "compare"
+    is_force_refresh = len(parts) > 1 and parts[1].lower() == "refresh"
     limit = 15
     if len(parts) > 1 and parts[1].isdigit():
         limit = min(max(int(parts[1]), 1), 50)
@@ -164,7 +166,7 @@ async def cmd_top_news(message: types.Message) -> None:
                     lines.append(f"{idx}. {score_str} — [{url}]({url})")
 
             lines.append("")
-            lines.append("💡 *Сравнить с базовой моделью: `/top compare` | Изменить кол-во: `/top 20`*")
+            lines.append("💡 *Сравнить: `/top compare` | Кол-во: `/top 20` | Обновить: `/top refresh`*")
 
             top_kbd = build_top_selection_keyboard(
                 issue_date=target_date,
@@ -172,26 +174,54 @@ async def cmd_top_news(message: types.Message) -> None:
                 show_confirm_button=False,
             )
 
-            # Sync top_items into site_issues table for target_date so callback queries find them
+            # Sync top_items into site_issues table (with freeze protection)
             import contextlib
             with contextlib.suppress(Exception):
                 from pulse.db.client import get_supabase_client
                 client = get_supabase_client()
-                client.table("site_issues").upsert({
-                    "issue_date": target_date,
-                    "title": f"Пульс дня — {target_date[8:10]}.{target_date[5:7]}.{target_date[:4]}",
-                    "image_path": "pending",
-                    "thumb480_path": "pending",
-                    "thumb128_path": "pending",
-                    "news": top_items,
-                    "status": "pending",
-                }, on_conflict="issue_date").execute()
+
+                # Check if news list is already frozen (cover uploaded)
+                existing_res = client.table("site_issues").select(
+                    "image_path,status,news"
+                ).eq("issue_date", target_date).execute()
+                existing_row = existing_res.data[0] if existing_res.data else None
+
+                news_already_frozen = (
+                    existing_row
+                    and existing_row.get("news")
+                    and has_valid_cover(existing_row.get("image_path"))
+                    and not is_force_refresh
+                )
+
+                if news_already_frozen:
+                    logger.info("news_list_frozen_skip_upsert", date=target_date)
+                    lines.append("\n🔒 *Список новостей зафиксирован (обложка загружена). "
+                                 "Для обновления: `/top refresh`*")
+                else:
+                    upsert_data = {
+                        "issue_date": target_date,
+                        "title": f"Пульс дня — {target_date[8:10]}.{target_date[5:7]}.{target_date[:4]}",
+                        "news": top_items,
+                    }
+                    # Preserve existing image_path/status if row exists
+                    if existing_row:
+                        upsert_data["image_path"] = existing_row.get("image_path", "pending")
+                        upsert_data["status"] = existing_row.get("status", "pending")
+                    else:
+                        upsert_data["image_path"] = "pending"
+                        upsert_data["thumb480_path"] = "pending"
+                        upsert_data["thumb128_path"] = "pending"
+                        upsert_data["status"] = "pending"
+                    client.table("site_issues").upsert(
+                        upsert_data, on_conflict="issue_date"
+                    ).execute()
 
         full_response = "\n".join(lines)
         await send_split_message(message, full_response, reply_markup=top_kbd)
     except Exception as e:
         logger.error("cmd_top_failed", error=str(e))
         await message.answer(f"❌ Ошибка при получении ТОП новостей: {e}")
+
 
 
 @router.message(Command("publish"))

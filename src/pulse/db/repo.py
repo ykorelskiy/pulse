@@ -274,6 +274,53 @@ class NewsRepo(BaseRepo):
                 return res.data[0] if res.data else data
             return data
 
+    def save_calend_ru_article(self, headline: str, url: str, summary: str = "") -> dict[str, Any]:
+        """Save or update calend_ru holiday article immediately with status='scored' and max scores."""
+        import re
+        clean_u = self.clean_url(url)
+        h_hash = self.compute_headline_hash(headline)
+        clean_hl = re.sub(r"^\d+\s*-\s*", "", headline)
+
+        data: dict[str, Any] = {
+            "source_id": "calend_ru",
+            "headline": headline,
+            "ru_headline": clean_hl,
+            "headline_hash": h_hash,
+            "url": clean_u,
+            "summary": summary,
+            "status": "scored",
+            "has_victims": False,
+            "relevance": 4,
+            "significance": 3,
+            "virality": 10,
+            "comedic_potential": 2,
+            "tone": 1,
+        }
+
+        if not self.client:
+            return data
+
+        try:
+            existing = (
+                self.client.table("news_items")
+                .select("*")
+                .eq("url", clean_u)
+                .limit(1)
+                .execute()
+            )
+            if existing and getattr(existing, "data", None):
+                row_id = existing.data[0]["id"]
+                res = self.client.table("news_items").update(data).eq("id", row_id).execute()
+                return res.data[0] if res.data else existing.data[0]
+
+            res = self.client.table("news_items").insert(data).execute()
+            return res.data[0] if res.data else data
+        except Exception:
+            with contextlib.suppress(Exception):
+                res = self.client.table("news_items").upsert(data, on_conflict="url").execute()
+                return res.data[0] if res.data else data
+            return data
+
     def get_pending_news(self, limit: int = 50) -> list[dict[str, Any]]:
         """Fetch news items waiting for LLM scoring."""
         if not self.client:
@@ -299,8 +346,9 @@ class NewsRepo(BaseRepo):
         if not self.client:
             return []
         try:
-            from pulse.publisher.site_publisher import get_active_cycle_start_iso
+            from pulse.publisher.site_publisher import get_active_cycle_start_iso, get_active_cycle_end_iso
             since_iso = get_active_cycle_start_iso(target_date_str)
+            until_iso = get_active_cycle_end_iso(target_date_str)
             all_items: list[dict[str, Any]] = []
             page_size = 1000
             offset = 0
@@ -309,6 +357,7 @@ class NewsRepo(BaseRepo):
                     self.client.table("news_items")
                     .select("*")
                     .gte("collected_at", since_iso)
+                    .lt("collected_at", until_iso)
                     .eq("status", "scored")
                     .range(offset, offset + page_size - 1)
                     .execute()
@@ -318,6 +367,25 @@ class NewsRepo(BaseRepo):
                 if len(items) < page_size:
                     break
                 offset += page_size
+
+            # Ensure calend_ru item for target_date_str is included even if updated after 18:00 MSK cutoff
+            if target_date_str:
+                calend_url = f"https://www.calend.ru/?date={target_date_str}"
+                with contextlib.suppress(Exception):
+                    calend_res = (
+                        self.client.table("news_items")
+                        .select("*")
+                        .eq("source_id", "calend_ru")
+                        .eq("status", "scored")
+                        .eq("url", calend_url)
+                        .limit(1)
+                        .execute()
+                    )
+                    if calend_res and getattr(calend_res, "data", None):
+                        c_item = calend_res.data[0]
+                        if not any(str(i.get("id")) == str(c_item.get("id")) for i in all_items):
+                            all_items.append(c_item)
+
             return all_items
         except Exception:
             pass
@@ -328,8 +396,9 @@ class NewsRepo(BaseRepo):
         if not self.client:
             return []
         try:
-            from pulse.publisher.site_publisher import get_active_cycle_start_iso
+            from pulse.publisher.site_publisher import get_active_cycle_start_iso, get_active_cycle_end_iso
             since_iso = get_active_cycle_start_iso(target_date_str)
+            until_iso = get_active_cycle_end_iso(target_date_str)
             all_items: list[dict[str, Any]] = []
             page_size = 1000
             offset = 0
@@ -338,6 +407,7 @@ class NewsRepo(BaseRepo):
                     self.client.table("news_items")
                     .select("id,source_id,status")
                     .gte("collected_at", since_iso)
+                    .lt("collected_at", until_iso)
                     .range(offset, offset + page_size - 1)
                     .execute()
                 )
