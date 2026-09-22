@@ -286,7 +286,9 @@ async def send_full_post_preview(
 ) -> None:
     """Send photo + 15 news caption + publish button preview."""
     image_path = row.get("image_path") or row.get("thumb480_path")
-    img_url = f"https://zyoznyeqvorhztrpgdjw.supabase.co/storage/v1/object/public/pulse-covers/{image_path}"
+    import time
+    ts = int(time.time())
+    img_url = f"https://zyoznyeqvorhztrpgdjw.supabase.co/storage/v1/object/public/pulse-covers/{image_path}?v={ts}"
 
     news_items = row.get("news") or []
     builder = CaptionBuilder()

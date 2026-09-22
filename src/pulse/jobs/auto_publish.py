@@ -63,8 +63,10 @@ async def run_auto_publish() -> None:
         logger.info("issue_already_published_skipping_duplicate", date=today_str)
         return
 
-    # Build image URL
-    img_url = f"https://zyoznyeqvorhztrpgdjw.supabase.co/storage/v1/object/public/pulse-covers/{image_path}"
+    # Build image URL with timestamp cache-buster
+    import time
+    ts = int(time.time())
+    img_url = f"https://zyoznyeqvorhztrpgdjw.supabase.co/storage/v1/object/public/pulse-covers/{image_path}?v={ts}"
     news_items: list[dict[str, Any]] = row.get("news") or []
     title = row.get("title")
 
