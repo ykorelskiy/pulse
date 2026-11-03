@@ -1,7 +1,8 @@
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+import zoneinfo
 
 from aiogram import Bot, F, Router, types
 from aiogram.enums import ParseMode
@@ -19,6 +20,33 @@ from pulse.publisher.site_publisher import get_active_issue_date, get_msk_today,
 
 logger = get_logger("pulse.bot.admin")
 router = Router()
+MSK_TZ = zoneinfo.ZoneInfo("Europe/Moscow")
+
+SCHEDULED_PUBLISH_TASKS: dict[str, dict[str, Any]] = {}
+
+
+async def _scheduled_publish_worker(target_date: str, delay_seconds: float, chat_id: int | None, bot: Bot | None) -> None:
+    """Worker task that sleeps until requested time and then executes run_auto_publish."""
+    try:
+        await asyncio.sleep(delay_seconds)
+        from pulse.jobs.auto_publish import run_auto_publish
+        await run_auto_publish(target_date=target_date)
+        SCHEDULED_PUBLISH_TASKS.pop(target_date, None)
+    except asyncio.CancelledError:
+        logger.info("scheduled_publish_cancelled", date=target_date)
+        raise
+    except Exception as e:
+        logger.error("scheduled_publish_failed", date=target_date, error=str(e))
+        if bot and chat_id:
+            try:
+                await bot.send_message(
+                    chat_id=chat_id,
+                    text=f"❌ **Ошибка при отложенной публикации выпуска от {target_date}:** {e}",
+                    parse_mode=ParseMode.MARKDOWN,
+                )
+            except Exception:
+                pass
+        SCHEDULED_PUBLISH_TASKS.pop(target_date, None)
 
 
 def save_admin_chat_id(user_id: int) -> None:
@@ -226,12 +254,73 @@ async def cmd_top_news(message: types.Message) -> None:
 
 @router.message(Command("publish"))
 async def cmd_publish_now(message: types.Message) -> None:
-    """Instantly publish today's ready issue to all channels (TG + VK + Website)."""
+    """Publish today's issue immediately or schedule it for a specific time.
+
+    Usage:
+    /publish -> Publish immediately
+    /publish 23:30 -> Schedule publish for 23:30 MSK
+    /publish status -> Check scheduled publish tasks
+    /publish cancel -> Cancel scheduled publish task
+    """
     if not is_admin(message.from_user):
         return
 
+    text = (message.text or "").strip()
+    parts = text.split(maxsplit=1)
+    arg = parts[1].strip().lower() if len(parts) > 1 else ""
+
     target_date = get_active_issue_date()
-    await message.answer(f"🚀 **Проверяю готовность выпуска от {target_date} и запускаю публикацию...**")
+
+    if arg in ("status", "list"):
+        if not SCHEDULED_PUBLISH_TASKS:
+            await message.answer("ℹ️ Нет запланированных отложенных публикаций.")
+            return
+        lines = ["⏰ **Запланированные отложенные публикации:**\n"]
+        for d, t_info in SCHEDULED_PUBLISH_TASKS.items():
+            lines.append(f"• `{d}` — запланировано на **{t_info['time_str']}**")
+        await message.answer("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
+        return
+
+    if arg in ("cancel", "stop"):
+        task_info = SCHEDULED_PUBLISH_TASKS.pop(target_date, None)
+        if not task_info and SCHEDULED_PUBLISH_TASKS:
+            target_date, task_info = SCHEDULED_PUBLISH_TASKS.popitem()
+        if task_info:
+            task_info["task"].cancel()
+            await message.answer(f"🚫 Запланированная публикация выпуска от `{target_date}` на **{task_info['time_str']}** отменена.", parse_mode=ParseMode.MARKDOWN)
+        else:
+            await message.answer("ℹ️ Нет активной запланированной публикации для отмены.")
+        return
+
+    is_scheduled = False
+    schedule_time_str = ""
+    target_dt = None
+
+    if arg:
+        import re
+        m = re.match(r"^(\d{1,2})[:\.](\d{2})$", arg)
+        if m:
+            hour, minute = int(m.group(1)), int(m.group(2))
+            if 0 <= hour <= 23 and 0 <= minute <= 59:
+                now_msk = datetime.now(MSK_TZ)
+                target_dt = now_msk.replace(hour=hour, minute=minute, second=0, microsecond=0)
+                if target_dt <= now_msk:
+                    target_dt += timedelta(days=1)
+                is_scheduled = True
+                schedule_time_str = f"{hour:02d}:{minute:02d} МСК"
+            else:
+                await message.answer("❌ Неверное время. Укажите время от 00:00 до 23:59.")
+                return
+        else:
+            await message.answer(
+                "❌ Неверный формат аргумента. Используйте:\n"
+                "• `/publish` — опубликовать сейчас\n"
+                "• `/publish 23:30` — опубликовать в 23:30 МСК\n"
+                "• `/publish status` — проверить статус\n"
+                "• `/publish cancel` — отменить",
+                parse_mode=ParseMode.MARKDOWN,
+            )
+            return
 
     try:
         from pulse.jobs.auto_publish import run_auto_publish
@@ -241,15 +330,56 @@ async def cmd_publish_now(message: types.Message) -> None:
         res = client.table("site_issues").select("*").eq("issue_date", target_date).execute()
         rows = res.data or []
 
+        if not rows:
+            yesterday_str = (datetime.now(MSK_TZ) - timedelta(days=1)).strftime("%Y-%m-%d")
+            res_yest = client.table("site_issues").select("*").eq("issue_date", yesterday_str).execute()
+            if res_yest.data and res_yest.data[0].get("status") != "published":
+                rows = res_yest.data
+                target_date = yesterday_str
+
         if not rows or not has_valid_cover(rows[0].get("image_path")):
             await message.answer(
-                f"❌ **Выпуск от {target_date} еще не сформирован!**\n\n"
+                f"❌ **Выпуск от {target_date} еще не сформирован или нет обложки!**\n\n"
                 "Для публикации необходимо сначала вызвать `/daily` и загрузить обложку."
             )
             return
 
-        # Run publish job immediately
-        await run_auto_publish()
+        if is_scheduled and target_dt:
+            now_msk = datetime.now(MSK_TZ)
+            delay_seconds = (target_dt - now_msk).total_seconds()
+
+            if target_date in SCHEDULED_PUBLISH_TASKS:
+                SCHEDULED_PUBLISH_TASKS[target_date]["task"].cancel()
+
+            task = asyncio.create_task(
+                _scheduled_publish_worker(
+                    target_date=target_date,
+                    delay_seconds=delay_seconds,
+                    chat_id=message.chat.id,
+                    bot=message.bot,
+                )
+            )
+            SCHEDULED_PUBLISH_TASKS[target_date] = {
+                "task": task,
+                "time_str": schedule_time_str,
+                "target_dt": target_dt,
+            }
+
+            mins_total = int(delay_seconds // 60)
+            hours_rem = mins_total // 60
+            mins_rem = mins_total % 60
+            dur_str = f"{hours_rem} ч {mins_rem} мин" if hours_rem > 0 else f"{mins_rem} мин"
+
+            await message.answer(
+                f"⏰ **Публикация выпуска от {target_date} запланирована на {schedule_time_str}!**\n\n"
+                f"Публикация выйдет автоматически через **{dur_str}**.\n"
+                f"Для отмены используйте `/publish cancel`.",
+                parse_mode=ParseMode.MARKDOWN,
+            )
+            return
+
+        await message.answer(f"🚀 **Проверяю готовность выпуска от {target_date} и запускаю публикацию...**")
+        await run_auto_publish(target_date=target_date)
         await message.answer(f"✅ **Команда публикации выпуска от {target_date} успешно выполнена!**")
     except Exception as e:
         logger.error("cmd_publish_now_failed", error=str(e))
@@ -310,6 +440,13 @@ async def send_full_post_preview(
     if text_body.startswith("**ПУЛЬС ДНЯ") or text_body.startswith("🖼 **ПУЛЬС ДНЯ"):
         lines = text_body.split("\n", 2)
         text_body = lines[-1].lstrip()
+
+    now_msk = datetime.now(MSK_TZ)
+    if now_msk.hour >= 20 and row.get("status") != "published":
+        text_body += (
+            "\n\n⚠️ **Время 20:00 МСК уже прошло.**\n"
+            "Выпуск можно опубликовать прямо сейчас командой `/publish` или запланировать на конкретное время командой `/publish 23:30`."
+        )
 
     await bot.send_photo(
         chat_id=chat_id,
@@ -823,26 +960,35 @@ async def cmd_status(message: types.Message) -> None:
 
 @router.message(Command("help"))
 async def cmd_help(message: types.Message) -> None:
-    """Show detailed help message for all admin commands."""
+    """Show detailed help message for all admin commands, or reader help for non-admins."""
     if not is_admin(message.from_user):
+        from pulse.bot.handlers.word import cmd_start
+        await cmd_start(message)
         return
 
     help_text = (
         "🤖 **СПРАВОЧНИК КОМАНД АДМИНИСТРАТОРА:**\n\n"
-        "🔸 `/status [дата]` — показать текущий статус подготовки выпуска (зафиксированы ли новости, загружена ли обложка, подтверждена ли публикация).\n"
-        "   └ *Формат даты: `YYYY-MM-DD`. Если без аргумента — использует текущую активную дату.*\n\n"
-        "🔸 `/prompt [дата]` — сгенерировать готовый промпт для нейросети с актуальными новостями.\n"
-        "   └ *Например: `/prompt 2026-08-09`.*\n\n"
-        "🔸 `/post [дата]` (или `/preview_post`) — посмотреть, как будет выглядеть текст или готовый пост на выбранный день.\n"
-        "   └ *Например: `/post 2026-08-09`.*\n\n"
+        "🚀 **ПУБЛИКАЦИЯ ВЫПУСКА:**\n"
+        "🔸 `/publish` — моментальная публикация выпуска во все каналы (TG, VK, Сайт).\n"
+        "🔸 `/publish 23:30` — отложенная публикация на указанное время по МСК (например, 23:30).\n"
+        "🔸 `/publish status` — проверить список запланированных отложенных публикаций.\n"
+        "🔸 `/publish cancel` — отменить запланированную отложенную публикацию.\n\n"
+        "📊 **ПОДГОТОВКА И КОНТРОЛЬ:**\n"
+        "🔸 `/status [дата]` — статус подготовки выпуска (зафиксированы ли новости, загружена ли обложка, опубликован ли выпуск).\n"
+        "   └ *Без аргумента — на сегодня; либо формат `YYYY-MM-DD` (например, `/status 2026-11-03`).*\n\n"
+        "🔸 `/post [дата]` (или `/preview_post`) — предпросмотр готового поста с текстом и обложкой.\n"
+        "   └ *Например: `/post 2026-11-03`.*\n\n"
+        "🔸 `/top [количество]` — показать топ позитивных новостей дня с оценками нейросети.\n"
+        "   └ *Например: `/top 20` (по умолчанию 15).*\n\n"
+        "🔸 `/prompt [дата]` — сгенерировать готовый промпт для нейросети под обложку дня.\n"
+        "   └ *Например: `/prompt 2026-11-03`.*\n\n"
         "🔸 `/reset [дата]` — **ОБНУЛИТЬ** сохраненный выпуск за этот день.\n"
-        "   └ *Удаляет новости и картинку из базы. Полезно, если вы хотите пересобрать выпуск вечером с новыми новостями.*\n\n"
-        "🔸 `/top [количество]` — показать топ позитивных новостей (с оценками нейросети).\n"
-        "   └ *Например: `/top 20` (по умолчанию показывает 15).*\n\n"
+        "   └ *Удаляет новости и картинку из базы. Полезно, если нужно пересобрать выпуск заново.*\n\n"
+        "📝 **СЛОВО ДНЯ:**\n"
         "🔸 `/word <слово>` — добавить слово в список скрытых слов-отгадок.\n"
         "   └ *Например: `/word слон`.*\n\n"
-        "🖼 **КАК ОПУБЛИКОВАТЬ ВЫПУСК:**\n"
-        "Просто отправьте боту картинку. Бот сам обрежет её, прикрепит свежие новости (если их еще нет в базе на сегодня) и выдаст кнопку «Подтвердить публикацию в 20:00»."
+        "🖼 **КАК ЗАГРУЗИТЬ ОБЛОЖКУ:**\n"
+        "Просто отправьте боту фото обложки. Бот сам обрежет её в 3 размерах (оригинал, 480px, 128px), загрузит в хранилище и пришлет предпросмотр поста."
     )
     await message.answer(help_text, parse_mode=ParseMode.MARKDOWN)
 

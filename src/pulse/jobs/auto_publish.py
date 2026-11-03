@@ -13,16 +13,31 @@ from pulse.publisher.orchestrator import MultiPublisherOrchestrator
 from pulse.publisher.site_publisher import get_msk_today, has_valid_cover
 
 
-async def run_auto_publish() -> None:
-    """Publish today's issue to all channels (TG, VK, Site) if cover image exists."""
+async def run_auto_publish(target_date: str | None = None) -> None:
+    """Publish specified or today's issue to all channels (TG, VK, Site) if cover image exists."""
     cfg = get_config().settings
     configure_logging(env=cfg.PULSE_ENV, log_level=cfg.LOG_LEVEL)
     logger = get_logger("pulse.jobs.auto_publish")
 
-    today_str = get_msk_today()
+    client = get_supabase_client()
+
+    if target_date:
+        today_str = target_date
+    else:
+        today_str = get_msk_today()
+        res_today = client.table("site_issues").select("image_path,status").eq("issue_date", today_str).execute()
+        today_has_cover = bool(res_today.data and has_valid_cover(res_today.data[0].get("image_path")))
+        if not today_has_cover:
+            from datetime import datetime, timedelta
+            yesterday_str = (datetime.strptime(today_str, "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
+            res_yest = client.table("site_issues").select("image_path,status").eq("issue_date", yesterday_str).execute()
+            if res_yest.data:
+                yest_row = res_yest.data[0]
+                if yest_row.get("status") != "published" and has_valid_cover(yest_row.get("image_path")):
+                    today_str = yesterday_str
+
     logger.info("auto_publish_starting", date=today_str)
 
-    client = get_supabase_client()
     res = client.table("site_issues").select("*").eq("issue_date", today_str).execute()
     rows = res.data or []
 

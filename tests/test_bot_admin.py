@@ -99,3 +99,78 @@ async def test_cmd_prompt_generates_txt_file():
         assert not mock_message.answer.called
 
 
+@pytest.mark.asyncio
+async def test_cmd_publish_scheduled_and_cancel():
+    from pulse.bot.handlers.admin import cmd_publish_now, SCHEDULED_PUBLISH_TASKS
+    SCHEDULED_PUBLISH_TASKS.clear()
+
+    mock_message = AsyncMock()
+    mock_message.from_user.id = 123456789
+    mock_message.from_user.username = "anta9onist"
+    mock_message.chat.id = 123456789
+    mock_message.bot = AsyncMock()
+
+    # 1. Test status when empty
+    mock_message.text = "/publish status"
+    await cmd_publish_now(mock_message)
+    mock_message.answer.assert_called_with("ℹ️ Нет запланированных отложенных публикаций.")
+
+    # 2. Test invalid time format
+    mock_message.text = "/publish invalid_time"
+    await cmd_publish_now(mock_message)
+    assert "Неверный формат аргумента" in mock_message.answer.call_args[0][0]
+
+    # 3. Test scheduling with HH:MM format
+    mock_message.text = "/publish 23:59"
+    with patch("pulse.db.client.get_supabase_client") as mock_db, \
+         patch("pulse.bot.handlers.admin.has_valid_cover", return_value=True):
+        mock_db.return_value.table.return_value.select.return_value.eq.return_value.execute.return_value.data = [
+            {"issue_date": "2026-08-25", "image_path": "2026/08/25/cover.webp"}
+        ]
+        await cmd_publish_now(mock_message)
+        assert len(SCHEDULED_PUBLISH_TASKS) == 1
+        assert "23:59 МСК" in mock_message.answer.call_args[0][0]
+
+    # 4. Test cancel command
+    mock_message.text = "/publish cancel"
+    await cmd_publish_now(mock_message)
+    assert len(SCHEDULED_PUBLISH_TASKS) == 0
+    assert "отменена" in mock_message.answer.call_args[0][0]
+
+
+@pytest.mark.asyncio
+async def test_cmd_help_admin():
+    from pulse.bot.handlers.admin import cmd_help
+
+    mock_message = AsyncMock()
+    mock_message.from_user.id = 123456789
+    mock_message.from_user.username = "anta9onist"
+
+    await cmd_help(mock_message)
+
+    assert mock_message.answer.called
+    response_text = mock_message.answer.call_args[0][0]
+    assert "СПРАВОЧНИК КОМАНД АДМИНИСТРАТОРА" in response_text
+    assert "/publish" in response_text
+    assert "/status" in response_text
+    assert "/post" in response_text
+    assert "/top" in response_text
+    assert "/prompt" in response_text
+    assert "/reset" in response_text
+
+
+@pytest.mark.asyncio
+async def test_cmd_help_non_admin():
+    from pulse.bot.handlers.admin import cmd_help
+
+    mock_message = AsyncMock()
+    mock_message.from_user.id = 99999999
+    mock_message.from_user.username = "random_reader"
+
+    with patch("pulse.bot.handlers.word.cmd_start", new_callable=AsyncMock) as mock_word_start:
+        await cmd_help(mock_message)
+        assert mock_word_start.called
+
+
+
+
