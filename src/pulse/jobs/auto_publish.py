@@ -1,6 +1,8 @@
 """Auto-publish job: runs at 20:00 MSK via cron, publishes today's issue to all channels."""
 
 import asyncio
+from datetime import datetime, timedelta, timezone
+import time
 from typing import Any
 
 from aiogram import Bot, types
@@ -11,6 +13,32 @@ from pulse.db.client import get_supabase_client
 from pulse.logging import configure_logging, get_logger
 from pulse.publisher.orchestrator import MultiPublisherOrchestrator
 from pulse.publisher.site_publisher import get_msk_today, has_valid_cover
+
+_UNPUBLISHED_STATUSES = {None, "", "pending", "awaiting_image"}
+
+
+async def _notify_publish_skipped(cfg: Any, logger: Any, issue_date: str) -> None:
+    """Alert admin in Telegram that today's publication was skipped due to missing cover."""
+    target_chat_id = cfg.ADMIN_CHAT_ID
+    if not target_chat_id or str(target_chat_id) == "123456789":
+        return
+
+    bot = Bot(token=cfg.TELEGRAM_BOT_TOKEN)
+    try:
+        await bot.send_message(
+            chat_id=target_chat_id,
+            text=(
+                f"❌ **ПУБЛИКАЦИЯ НЕ СОСТОЯЛАСЬ!**\n\n"
+                f"Выпуск «Пульс дня — {issue_date}» не опубликован:\n"
+                f"🖼 Обложка не была загружена.\n\n"
+                f"Загрузите обложку и выполните `/publish` для ручной публикации."
+            ),
+            parse_mode=ParseMode.MARKDOWN,
+        )
+    except Exception as e:
+        logger.error("failed_sending_skip_alert", error=str(e))
+    finally:
+        await bot.session.close()
 
 
 async def run_auto_publish(target_date: str | None = None) -> None:
@@ -28,12 +56,20 @@ async def run_auto_publish(target_date: str | None = None) -> None:
         res_today = client.table("site_issues").select("image_path,status").eq("issue_date", today_str).execute()
         today_has_cover = bool(res_today.data and has_valid_cover(res_today.data[0].get("image_path")))
         if not today_has_cover:
-            from datetime import datetime, timedelta
             yesterday_str = (datetime.strptime(today_str, "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
-            res_yest = client.table("site_issues").select("image_path,status").eq("issue_date", yesterday_str).execute()
+            res_yest = (
+                client.table("site_issues")
+                .select("image_path,status,published")
+                .eq("issue_date", yesterday_str)
+                .execute()
+            )
             if res_yest.data:
                 yest_row = res_yest.data[0]
-                if yest_row.get("status") != "published" and has_valid_cover(yest_row.get("image_path")):
+                is_never_published = (
+                    not yest_row.get("published")
+                    and yest_row.get("status") in _UNPUBLISHED_STATUSES
+                )
+                if is_never_published and has_valid_cover(yest_row.get("image_path")):
                     today_str = yesterday_str
 
     logger.info("auto_publish_starting", date=today_str)
@@ -43,6 +79,7 @@ async def run_auto_publish(target_date: str | None = None) -> None:
 
     if not rows:
         logger.warning("no_issue_found_for_today", date=today_str)
+        await _notify_publish_skipped(cfg, logger, today_str)
         return
 
     row = rows[0]
@@ -50,36 +87,16 @@ async def run_auto_publish(target_date: str | None = None) -> None:
 
     if not has_valid_cover(image_path):
         logger.info("no_cover_uploaded_skipping_publish", date=today_str)
-
-        # Alert admin that publication was skipped
-        target_chat_id = cfg.ADMIN_CHAT_ID
-        if target_chat_id and str(target_chat_id) != "123456789":
-            bot = Bot(token=cfg.TELEGRAM_BOT_TOKEN)
-            try:
-                await bot.send_message(
-                    chat_id=target_chat_id,
-                    text=(
-                        f"❌ **ПУБЛИКАЦИЯ НЕ СОСТОЯЛАСЬ!**\n\n"
-                        f"Выпуск «Пульс дня — {today_str}» не опубликован:\n"
-                        f"🖼 Обложка не была загружена.\n\n"
-                        f"Загрузите обложку и выполните `/publish` для ручной публикации."
-                    ),
-                    parse_mode=ParseMode.MARKDOWN,
-                )
-            except Exception as e:
-                logger.error("failed_sending_skip_alert", error=str(e))
-            finally:
-                await bot.session.close()
-
+        await _notify_publish_skipped(cfg, logger, today_str)
         return
 
-    # Check if issue was already published today
-    if row.get("status") == "published":
-        logger.info("issue_already_published_skipping_duplicate", date=today_str)
+    # Check if issue was already published (for cron, skip partially_published as well to prevent duplicates)
+    status = row.get("status")
+    if status == "published" or (target_date is None and status == "partially_published"):
+        logger.info("issue_already_published_skipping_duplicate", date=today_str, status=status)
         return
 
     # Build image URL with timestamp cache-buster
-    import time
     ts = int(time.time())
     img_url = f"https://zyoznyeqvorhztrpgdjw.supabase.co/storage/v1/object/public/pulse-covers/{image_path}?v={ts}"
     news_items: list[dict[str, Any]] = row.get("news") or []
@@ -100,7 +117,6 @@ async def run_auto_publish(target_date: str | None = None) -> None:
     final_status = "published" if all_success else "partially_published"
 
     try:
-        from datetime import datetime, timezone
         client.table("site_issues").update({
             "published": True if all_success else False,
             "status": final_status,
