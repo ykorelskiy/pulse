@@ -136,3 +136,88 @@ def test_get_scored_24h_news_includes_target_date_calend_ru() -> None:
 
     items = repo.get_scored_24h_news(target_date_str=target_date)
     assert any(i.get("source_id") == "calend_ru" for i in items)
+
+
+_SAMPLE_MY_CALEND_HTML = """
+<section>
+  <h2>Праздники сегодня, 11 декабря</h2>
+  <ul class="holidays-items">
+    <li><a href="https://my-calend.ru/holidays/den-gor">Международный день гор</a>
+      <form class="inline-block holidays-like" method="post"><button><span>2669</span></button></form>
+    </li>
+    <li><a href="https://my-calend.ru/holidays/tango">Международный день танго</a>
+      <form class="inline-block holidays-like" method="post"><button><span>3266</span></button></form>
+    </li>
+    <li><span>День Андреевского флага</span>
+      <form class="inline-block holidays-like" method="post"><button><span>2717</span></button></form>
+    </li>
+    <li><span>День колец из лапши</span></li>
+    <li><span>Праздник 5</span></li>
+    <li><span>Праздник 6 (лишний)</span></li>
+  </ul>
+</section>
+"""
+
+
+def test_parse_my_calend_html_extracts_up_to_5_without_likes() -> None:
+    from pulse.sources.rss import CalendRuAdapter
+
+    titles = CalendRuAdapter.parse_my_calend_html(_SAMPLE_MY_CALEND_HTML, today_day=11, today_month=12)
+    assert titles == [
+        "Международный день гор",
+        "Международный день танго",
+        "День Андреевского флага",
+        "День колец из лапши",
+        "Праздник 5",
+    ]
+
+
+def test_parse_my_calend_html_rejects_mismatched_date() -> None:
+    from pulse.sources.rss import CalendRuAdapter
+
+    titles = CalendRuAdapter.parse_my_calend_html(_SAMPLE_MY_CALEND_HTML, today_day=12, today_month=12)
+    assert titles == []
+
+
+@pytest.mark.asyncio
+async def test_calend_ru_adapter_uses_fallback_when_primary_unavailable() -> None:
+    from unittest.mock import AsyncMock, patch
+    from pulse.sources.rss import CalendRuAdapter, RSSSourceAdapter
+
+    adapter = CalendRuAdapter("calend_ru", "https://www.calend.ru/rss/calend.rss", "Календарь праздников")
+    fixed_utc = datetime(2026, 12, 11, 15, 0, tzinfo=timezone.utc)
+
+    with patch.object(RSSSourceAdapter, "fetch_latest", new=AsyncMock(return_value=[])), \
+         patch.object(adapter, "_fetch_my_calend_titles", new=AsyncMock(return_value=["Международный день гор", "День танго"])), \
+         patch("pulse.sources.rss.datetime") as mock_dt:
+        mock_dt.now.return_value = fixed_utc
+        articles = await adapter.fetch_latest()
+
+    assert len(articles) == 1
+    assert articles[0].source_id == "calend_ru"
+    assert articles[0].headline == "Праздники сегодня: Международный день гор, День танго"
+    assert articles[0].url == "https://www.calend.ru/?date=2026-12-11"
+
+
+@pytest.mark.asyncio
+async def test_calend_ru_adapter_prefers_primary_rss_over_fallback() -> None:
+    from unittest.mock import AsyncMock, patch
+    from pulse.sources.base import NewsArticle
+    from pulse.sources.rss import CalendRuAdapter, RSSSourceAdapter
+
+    adapter = CalendRuAdapter("calend_ru", "https://www.calend.ru/rss/calend.rss", "Календарь праздников")
+    fixed_utc = datetime(2026, 12, 11, 15, 0, tzinfo=timezone.utc)
+    primary_items = [
+        NewsArticle(source_id="calend_ru", headline="11 - День из основного RSS", url="https://www.calend.ru/1"),
+    ]
+    fallback_mock = AsyncMock(return_value=["Не должен вызываться"])
+
+    with patch.object(RSSSourceAdapter, "fetch_latest", new=AsyncMock(return_value=primary_items)), \
+         patch.object(adapter, "_fetch_my_calend_titles", new=fallback_mock), \
+         patch("pulse.sources.rss.datetime") as mock_dt:
+        mock_dt.now.return_value = fixed_utc
+        articles = await adapter.fetch_latest()
+
+    fallback_mock.assert_not_called()
+    assert len(articles) == 1
+    assert articles[0].headline == "Праздники сегодня: День из основного RSS"
