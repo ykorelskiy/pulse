@@ -172,5 +172,15 @@ async def test_cmd_help_non_admin():
         assert mock_word_start.called
 
 
+def test_create_ipv4_session_forces_af_inet():
+    import socket
+    from pulse.bot.main import create_ipv4_session
+
+    session = create_ipv4_session()
+    assert session._connector_init["family"] == socket.AF_INET
+    assert session._connector_init["ttl_dns_cache"] == 300
+
+
+
 
 
